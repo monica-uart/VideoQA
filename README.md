@@ -1,7 +1,8 @@
 # VideoQA
 
-A Windows app that **watches and listens to a video** and writes every defect it finds,
-with its **timestamp**, into a log file (`.log`) and a spreadsheet (`.csv`).
+A Windows app that **watches and listens to videos** and writes every defect it finds,
+with its **timestamp**, into **one combined report** for all checked videos:
+a log file (`.log`, with a summary table) and a single sheet (`.csv`, opens in Excel).
 
 Input: **only the video**. No script or metadata needed.
 

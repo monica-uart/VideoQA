@@ -16,25 +16,40 @@ from pathlib import Path
 
 
 def run_cli(argv: list[str]) -> int:
-    from videoqa.analyzer import ALL_CHECKS, analyze, collect_videos, write_report
+    from datetime import datetime
+
+    from videoqa.analyzer import ALL_CHECKS, analyze, collect_videos, write_combined_report, write_report
 
     ap = argparse.ArgumentParser(prog="VideoQA")
     ap.add_argument("inputs", nargs="+", help="video files or folders")
-    ap.add_argument("-o", "--out", help="folder for the log files (default: next to each video)")
+    ap.add_argument("-o", "--out", help="folder for the report (default: 'VideoQA_logs' next to the first video)")
     ap.add_argument("--skip", nargs="*", default=[], choices=list(ALL_CHECKS), help="checks to skip")
+    ap.add_argument("--per-video", action="store_true", help="also save a separate log + sheet for each video")
     a = ap.parse_args(argv)
     checks = set(ALL_CHECKS) - set(a.skip)
     vids = collect_videos(a.inputs)
+    if not vids:
+        print("No videos found.", flush=True)
+        return 1
+    out_dir = Path(a.out) if a.out else Path(vids[0]).parent / "VideoQA_logs"
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    results: list[dict] = []
     status = 0
-    for v in vids:
-        out_dir = Path(a.out) if a.out else Path(v).parent / "VideoQA_logs"
+    for i, v in enumerate(vids, 1):
+        print(f"\n=== ({i}/{len(vids)}) {v}", flush=True)
         try:
             d, notes = analyze(v, checks, lambda m: print(m, flush=True))
-            log, _ = write_report(v, d, notes, out_dir)
-            print(f"{len(d)} defect(s) -> {log}", flush=True)
+            notes.pop("_ad", None)  # free the big sound data
+            results.append({"path": v, "defects": d, "notes": notes})
+            if a.per_video:
+                write_report(v, d, notes, out_dir)
+            print(f"{len(d)} defect(s)", flush=True)
         except Exception as e:
+            results.append({"path": v, "error": str(e)})
             print(f"FAILED {v}: {e}", flush=True)
             status = 1
+        log, sheet = write_combined_report(results, out_dir, stamp)  # saved after every video
+    print(f"\nReport (all videos): {log}\nSheet  (all videos): {sheet}", flush=True)
     return status
 
 
@@ -43,7 +58,7 @@ def run_gui() -> None:
     from tkinter import filedialog, messagebox, ttk
 
     from videoqa import __version__
-    from videoqa.analyzer import ALL_CHECKS, VIDEO_EXT, analyze, collect_videos, write_report
+    from videoqa.analyzer import ALL_CHECKS, VIDEO_EXT, analyze, collect_videos, write_combined_report, write_report
 
     root = tk.Tk()
     root.title(f"VideoQA {__version__} - video defect finder")
@@ -53,8 +68,9 @@ def run_gui() -> None:
     files: list[str] = []
     q: queue.Queue = queue.Queue()
     out_var = tk.StringVar(value="")
+    per_video_var = tk.BooleanVar(value=False)
     running = {"on": False}
-    last_log = {"path": None}
+    last_log = {"path": None, "sheet": None}
 
     top = ttk.Frame(root, padding=10)
     top.pack(fill="x")
@@ -94,7 +110,7 @@ def run_gui() -> None:
     ttk.Button(btns, text="Add a folder...", command=add_folder).pack(side="left", padx=6)
     ttk.Button(btns, text="Remove selected", command=remove_sel).pack(side="left", padx=6)
 
-    ttk.Label(top, text="2. Where to save the log files (empty = a 'VideoQA_logs' folder next to each video)",
+    ttk.Label(top, text="2. Where to save the report (empty = a 'VideoQA_logs' folder next to the first video)",
               font=("Segoe UI", 10, "bold")).grid(row=3, column=0, sticky="w", pady=(12, 0))
     of = ttk.Frame(top)
     of.grid(row=4, column=0, columnspan=4, sticky="ew")
@@ -109,14 +125,21 @@ def run_gui() -> None:
         v = tk.BooleanVar(value=True)
         check_vars[k] = v
         ttk.Checkbutton(cf, text=label, variable=v).grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 18))
+    ttk.Label(top, text="All videos go into ONE report (.log) and ONE sheet (.csv, opens in Excel).",
+              foreground="#555").grid(row=7, column=0, sticky="w", pady=(10, 0))
+    ttk.Checkbutton(top, text="Also save a separate log for each video", variable=per_video_var).grid(
+        row=8, column=0, sticky="w")
 
     act = ttk.Frame(root, padding=(10, 0))
     act.pack(fill="x")
     start_btn = ttk.Button(act, text="▶  Start checking")
     start_btn.pack(side="left")
-    open_btn = ttk.Button(act, text="Open last log", state="disabled",
+    open_btn = ttk.Button(act, text="Open report", state="disabled",
                           command=lambda: last_log["path"] and os.startfile(last_log["path"]))
     open_btn.pack(side="left", padx=6)
+    sheet_btn = ttk.Button(act, text="Open sheet", state="disabled",
+                           command=lambda: last_log["sheet"] and os.startfile(last_log["sheet"]))
+    sheet_btn.pack(side="left", padx=(0, 6))
     folder_btn = ttk.Button(act, text="Open log folder", state="disabled",
                             command=lambda: last_log["path"] and os.startfile(str(Path(last_log["path"]).parent)))
     folder_btn.pack(side="left")
@@ -130,24 +153,36 @@ def run_gui() -> None:
         txt.insert("end", msg + "\n")
         txt.see("end")
 
-    def worker(vids: list[str], checks: set[str], out: str):
+    def worker(vids: list[str], checks: set[str], out: str, per_video: bool):
+        from datetime import datetime
+
         total_def = 0
+        out_dir = Path(out) if out else Path(vids[0]).parent / "VideoQA_logs"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        results: list[dict] = []
+        lp = cp = None
         for i, v in enumerate(vids):
             q.put(("log", f"\n=== ({i + 1}/{len(vids)}) {v}"))
             q.put(("bar", 100 * i / len(vids)))
             try:
                 d, notes = analyze(v, checks, lambda m: q.put(("log", m)))
-                out_dir = Path(out) if out else Path(v).parent / "VideoQA_logs"
-                lp, cp = write_report(v, d, notes, out_dir)
+                notes.pop("_ad", None)
+                results.append({"path": v, "defects": d, "notes": notes})
+                if per_video:
+                    write_report(v, d, notes, out_dir)
                 total_def += len(d)
-                q.put(("log", f"Found {len(d)} defect(s). Log: {lp}"))
+                q.put(("log", f"Found {len(d)} defect(s)."))
                 for dd in d[:200]:
                     q.put(("log", f"   {dd.time_label()}  {dd.kind}  {dd.message}"))
-                q.put(("last", str(lp)))
             except Exception as e:
+                results.append({"path": v, "error": str(e)})
                 q.put(("log", f"FAILED: {e}"))
+            lp, cp = write_combined_report(results, out_dir, stamp)  # saved after every video
+            q.put(("last", str(lp)))
+            q.put(("sheet", str(cp)))
         q.put(("bar", 100))
-        q.put(("done", f"Finished {len(vids)} video(s), {total_def} defect(s) found."))
+        q.put(("done", f"Finished {len(vids)} video(s), {total_def} defect(s) found.\n"
+                       f"Report (all videos): {lp}\nSheet  (all videos, opens in Excel): {cp}"))
 
     def start():
         if running["on"]:
@@ -161,7 +196,7 @@ def run_gui() -> None:
             return
         running["on"] = True
         start_btn.config(state="disabled")
-        threading.Thread(target=worker, args=(list(files), checks, out_var.get().strip()), daemon=True).start()
+        threading.Thread(target=worker, args=(list(files), checks, out_var.get().strip(), per_video_var.get()), daemon=True).start()
 
     start_btn.config(command=start)
 
@@ -177,6 +212,9 @@ def run_gui() -> None:
                     last_log["path"] = val
                     open_btn.config(state="normal")
                     folder_btn.config(state="normal")
+                elif kind == "sheet":
+                    last_log["sheet"] = val
+                    sheet_btn.config(state="normal")
                 elif kind == "done":
                     log("\n" + val)
                     running["on"] = False
@@ -186,7 +224,7 @@ def run_gui() -> None:
         root.after(150, poll)
 
     log("Welcome! Add videos, then press 'Start checking'.\n"
-        "Each video gets a .log file (easy to read) and a .csv file (open in Excel) with every defect and its time.\n"
+        "All videos go into ONE report (.log, easy to read) and ONE sheet (.csv, open in Excel) with every defect and its time.\n"
         "Items marked '(please check)' are guesses - a person should confirm them.")
     poll()
     if os.environ.get("VIDEOQA_SMOKE"):  # used by the build test: open, then close by itself

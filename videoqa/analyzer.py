@@ -43,7 +43,10 @@ def analyze(path: str, checks: set[str], progress: ProgressFn) -> tuple[list[Def
         outer(msg)
 
     progress("Reading the video label...")
-    info = probe(path)
+    try:
+        info = probe(path)
+    except Exception:
+        raise RuntimeError("Cannot open this file - it is damaged or not a video") from None
     notes["info"] = info
     defects: list[Defect] = []
 
@@ -130,11 +133,95 @@ def _safe(fn, key, notes):
         return []
 
 
+CSV_HEADER = ["video", "folder", "start", "end", "start_seconds", "end_seconds", "defect", "details",
+              "confidence", "please_check"]
+
+
+def _csv_rows(path: str, defects: list[Defect]) -> list[list[str]]:
+    p = Path(path)
+    return [[p.name, str(p.parent), fmt_ts(d.start), fmt_ts(d.end) if d.end is not None else "", f"{d.start:.3f}",
+             f"{d.end:.3f}" if d.end is not None else "", d.kind, d.message, f"{d.confidence:.2f}",
+             "yes" if d.review else "no"] for d in defects]
+
+
+def _count_by_kind(defects: list[Defect]) -> dict[str, int]:
+    by_kind: dict[str, int] = {}
+    for d in defects:
+        by_kind[d.kind] = by_kind.get(d.kind, 0) + 1
+    return dict(sorted(by_kind.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def write_combined_report(results: list[dict], out_dir: Path, stamp: str | None = None) -> tuple[Path, Path]:
+    """ONE log file + ONE sheet (.csv, opens in Excel) for every video of a run.
+    results: [{"path", "defects", "notes"}] or [{"path", "error"}] for a video that failed."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    log, csvp = out_dir / f"VideoQA_report_{stamp}.log", out_dir / f"VideoQA_report_{stamp}.csv"
+    ok = [r for r in results if "error" not in r]
+    failed = [r for r in results if "error" in r]
+    total = sum(len(r["defects"]) for r in ok)
+
+    lines = [
+        "=== VideoQA Report (all videos) ===",
+        f"Scanned : {datetime.now():%Y-%m-%d %H:%M:%S}   (VideoQA {__version__})",
+        f"Videos  : {len(results)} checked, {len(failed)} failed     Defects found: {total}",
+        "",
+        "SUMMARY",
+    ]
+    name_w = max([len(Path(r["path"]).name) for r in results] + [10])
+    lines.append(f"  {'#':>3}  {'Video':<{name_w}}  {'Duration':<12}  {'Defects':>7}  Defect types")
+    for i, r in enumerate(results, 1):
+        name = Path(r["path"]).name
+        if "error" in r:
+            lines.append(f"  {i:>3}  {name:<{name_w}}  {'-':<12}  {'FAILED':>7}  {r['error']}")
+            continue
+        info = r["notes"].get("info")
+        dur = fmt_ts(info.video_duration or info.duration) if info else "-"
+        kinds = ", ".join(f"{k} {v}" for k, v in _count_by_kind(r["defects"]).items()) or "none"
+        lines.append(f"  {i:>3}  {name:<{name_w}}  {dur:<12}  {len(r['defects']):>7}  {kinds}")
+    if ok:
+        lines += ["", "Defects by type (all videos):"]
+        for k, v in _count_by_kind([d for r in ok for d in r["defects"]]).items():
+            lines.append(f"  {k:<16} {v}")
+    lines.append("")
+    for i, r in enumerate(results, 1):
+        lines.append("=" * 100)
+        lines.append(f"({i}/{len(results)})")
+        if "error" in r:
+            lines += [f"File     : {r['path']}", f"FAILED   : {r['error']}", ""]
+            continue
+        lines += _video_section(r["path"], r["defects"], r["notes"]) + [""]
+    log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    with csvp.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(CSV_HEADER)
+        for r in results:
+            p = Path(r["path"])
+            if "error" in r:
+                w.writerow([p.name, str(p.parent), "", "", "", "", "FAILED", r["error"], "", ""])
+            elif not r["defects"]:
+                w.writerow([p.name, str(p.parent), "", "", "", "", "NO_DEFECTS", "No defects found", "", ""])
+            else:
+                w.writerows(_csv_rows(r["path"], r["defects"]))
+    return log, csvp
+
+
 def write_report(path: str, defects: list[Defect], notes: dict, out_dir: Path) -> tuple[Path, Path]:
+    """Separate log + sheet for a single video."""
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     base = out_dir / f"{safe_name(path)}_QA_{stamp}"
     log, csvp = base.with_suffix(".log"), base.with_suffix(".csv")
+    log.write_text("\n".join(_video_section(path, defects, notes)) + "\n", encoding="utf-8")
+    with csvp.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(CSV_HEADER)
+        w.writerows(_csv_rows(path, defects))
+    return log, csvp
+
+
+def _video_section(path: str, defects: list[Defect], notes: dict) -> list[str]:
     info = notes.get("info")
     width = max([len(d.time_label()) for d in defects] + [30])
     lines = [
@@ -159,25 +246,13 @@ def write_report(path: str, defects: list[Defect], notes: dict, out_dir: Path) -
         lines.append(f"{d.time_label():<{width}}  {d.kind:<16} {d.message}   (confidence {d.confidence:.2f}){tag}")
     lines.append("")
     lines.append(f"Total defects: {len(defects)}")
-    by_kind: dict[str, int] = {}
-    for d in defects:
-        by_kind[d.kind] = by_kind.get(d.kind, 0) + 1
-    for k, v in sorted(by_kind.items()):
+    for k, v in _count_by_kind(defects).items():
         lines.append(f"  {k:<16} {v}")
     if notes.get("timings"):
         lines += ["", "Time spent per step:"] + [f"  {s:6.0f}s  {n}" for n, s in notes["timings"]]
     if notes.get("errors"):
         lines += ["", "--- technical error details ---"] + notes["errors"]
-    log.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-    with csvp.open("w", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f)
-        w.writerow(["file", "start", "end", "start_seconds", "end_seconds", "defect", "details", "confidence", "please_check"])
-        for d in defects:
-            w.writerow([path, fmt_ts(d.start), fmt_ts(d.end) if d.end is not None else "", f"{d.start:.3f}",
-                        f"{d.end:.3f}" if d.end is not None else "", d.kind, d.message, f"{d.confidence:.2f}",
-                        "yes" if d.review else "no"])
-    return log, csvp
+    return lines
 
 
 def collect_videos(paths: list[str]) -> list[str]:

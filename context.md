@@ -320,6 +320,15 @@ testing on **real videos with people talking**.
 The simple mouth measure cannot reliably match lips to voice when the face is small.
 A proper fix is a trained lip-sync AI (**SyncNet**). This is the suggested next step.
 
+### One log sheet for all videos (2026-12-01)
+Checking many videos now gives **just 2 files** for the whole run:
+- `VideoQA_report_<date>.log`: a **summary table** (one line per video), then all defects per video
+- `VideoQA_report_<date>.csv`: **one sheet** for Excel, one row per defect, video name in the first column.
+  Videos with no defects show as `NO_DEFECTS`, broken files as `FAILED`, so every video is listed.
+
+The report is saved again after every video. A separate log per video is still possible
+(tick box in the window, or `--per-video` on the command line).
+
 ### Not tested yet
 - **Language change**: Windows on this PC only has English voices, so we could not make
   a test video with two languages. On the test video the robot correctly says

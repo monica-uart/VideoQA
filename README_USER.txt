@@ -4,18 +4,21 @@ VideoQA - automatic video defect finder
 HOW TO USE (window)
   1. Double-click VideoQA.exe
   2. Click "Add video files..." or "Add a folder..."
-  3. (Optional) choose where to save the logs. If empty, a "VideoQA_logs" folder is made next to each video.
+  3. (Optional) choose where to save the report. If empty, a "VideoQA_logs" folder is made next to the first video.
   4. Untick any checks you don't need (unticking "Audio language change" makes it much faster)
   5. Click "Start checking"
-  6. When it finishes, click "Open last log"
+  6. When it finishes, click "Open report" or "Open sheet"
 
 HOW TO USE (command line / batch)
   VideoQA.exe "D:\Videos\episode1.mp4" "D:\Videos\Season2" -o "D:\QA_logs"
   VideoQA.exe "D:\Videos" --skip language gender
+  VideoQA.exe "D:\Videos" --per-video        (also one log per video)
 
-WHAT YOU GET for each video
-  <video>_QA_<date>.log  - easy-to-read list of every defect with its time
-  <video>_QA_<date>.csv  - same list for Excel
+WHAT YOU GET - ONE report for ALL the videos you checked
+  VideoQA_report_<date>.log  - summary table of all videos, then every defect with its time
+  VideoQA_report_<date>.csv  - ONE sheet for Excel: one row per defect, with the video name in column A
+                               (videos with no defects -> "NO_DEFECTS", unreadable files -> "FAILED")
+  The report is saved again after every video, so a long batch keeps what is finished.
 
 DEFECTS IT LOOKS FOR
   MISSING_IMAGE    black / blank screen
