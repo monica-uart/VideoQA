@@ -273,7 +273,7 @@ Total defects: 8
 - Double-click `VideoQA.exe` → add videos → **Start checking** → a `.log` file (easy to read)
   and a `.csv` file (for Excel) are written for every video.
 - It can also run from the command line for many videos at once (see `README.txt` in the folder).
-- Speed: a 50-second video takes about **37 seconds**. The very first run is slower
+- Speed: a 16-minute video takes about **4.3 minutes**; a 50-second video about **36 seconds**. The very first run is slower
   because Windows scans the new files.
 
 ### Test results
@@ -328,6 +328,19 @@ Checking many videos now gives **just 2 files** for the whole run:
 
 The report is saved again after every video. A separate log per video is still possible
 (tick box in the window, or `--per-video` on the command line).
+
+### Faster checking (2026-12-01)
+The 16-minute lesson now takes **4.3 minutes instead of 7.3** (same 13 alarms):
+1. **Jobs at the same time**: the language AI and the decoder check run in the background
+   while the robot watches the pictures (before, they ran one after another).
+2. **Smarter language check**: it first listens to big pieces of about 20-30 seconds
+   (the AI takes the same time for 30 s as for 10 s), and only "listens closer"
+   (8-second pieces) where a big piece does not sound like the main language.
+   On a video with no language change, that's about 1/3 of the listening.
+
+Language check test (`tests	est_language.py`): with a stand-in AI, a planted 15 s "Spanish" part
+is found at exactly the right time. The real AI could not be tested on real foreign speech, because
+Windows here only has English voices (an English voice reading Spanish sounds like accented English).
 
 ### Not tested yet
 - **Language change**: Windows on this PC only has English voices, so we could not make

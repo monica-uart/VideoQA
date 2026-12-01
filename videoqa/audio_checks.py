@@ -10,7 +10,7 @@ from scipy.signal import find_peaks
 
 from .audio_core import HOP, AudioData
 from .common import (AUDIO_DELAY, AUDIO_LAG, AUDIO_OVERLAP, DOUBLE_BGM, GENDER_MISMATCH, LANGUAGE_CHANGE,
-                     NO_AUDIO, Defect, ProgressFn, clamp01, merge_intervals, models_dir, runs)
+                     NO_AUDIO, Defect, ProgressFn, clamp01, fmt_ts, merge_intervals, models_dir, runs)
 from .media import SR, MediaInfo
 from .video_checks import VideoData
 
@@ -330,13 +330,15 @@ def _same(a: str, b: str) -> bool:
     return a == b or any(a in g and b in g for g in SAME_GROUP)
 
 
-def speech_chunks(segs: list[tuple[float, float]], target: float = 10.0) -> list[tuple[float, float]]:
+def speech_chunks(segs: list[tuple[float, float]], target: float = 10.0,
+                  max_gap: float = 1.0) -> list[tuple[float, float]]:
+    """Group talking parts into pieces of about `target` seconds (pauses up to `max_gap` are bridged)."""
     chunks: list[list[float]] = []
     for s, e in segs:
         while e - s > target * 1.5:
             chunks.append([s, s + target])
             s += target
-        if chunks and s - chunks[-1][1] < 1.0 and e - chunks[-1][0] <= target * 1.3:
+        if chunks and s - chunks[-1][1] < max_gap and e - chunks[-1][0] <= target * 1.3:
             chunks[-1][1] = e
         else:
             chunks.append([s, e])
@@ -365,28 +367,53 @@ def _whisper():
     return _WHISPER
 
 
+def _clip_segments(segs: list[tuple[float, float]], s: float, e: float) -> list[tuple[float, float]]:
+    return [(max(a, s), min(b, e)) for a, b in segs if b > s and a < e]
+
+
 def check_language(ad: AudioData, progress: ProgressFn) -> tuple[list[Defect], str]:
+    """Two passes, to save time:
+    1) listen to big pieces (~20-30 s of speech each; the AI costs the same for 30 s as for 10 s)
+    2) only where a big piece sounds different from the main language, listen closer in ~8 s pieces."""
     model = _whisper()
     if model is None:
         return [], "(language model missing)"
-    chunks = speech_chunks(ad.speech)
-    if not chunks:
+    coarse = speech_chunks(ad.speech, target=20.0, max_gap=3.0)
+    if not coarse:
         return [], "(no speech found)"
-    res = []
-    for i, (s, e) in enumerate(chunks):
-        progress(f"  Listening for language... piece {i + 1}/{len(chunks)}")
+
+    def detect(s: float, e: float):
         lang, prob, allp = model.detect_language(audio=ad.x[int(s * SR):int(e * SR)])
-        res.append((s, e, lang, prob, dict(allp)))
+        return s, e, lang, prob, dict(allp)
+
+    res = []
+    for i, (s, e) in enumerate(coarse):
+        progress(f"  Language: listening to piece {i + 1}/{len(coarse)}")
+        res.append(detect(s, e))
     score: dict[str, float] = {}
     for s, e, lang, prob, allp in res:
         for k, v in allp.items():
             score[k] = score.get(k, 0.0) + v * (e - s)
     main = max(score, key=score.get)
+
+    def main_p(allp: dict) -> float:
+        return sum(v for k, v in allp.items() if _same(k, main))
+
     flagged = []
     for s, e, lang, prob, allp in res:
-        main_p = sum(v for k, v in allp.items() if _same(k, main))
-        if not _same(lang, main) and prob >= 0.6 and main_p < 0.25:
-            flagged.append((s, e, lang, prob))
+        if _same(lang, main) and main_p(allp) >= 0.75:
+            continue  # clearly the main language - nothing to look at
+        progress(f"  Language: listening closer at {fmt_ts(s)}")
+        fine = speech_chunks(_clip_segments(ad.speech, s, e), target=8.0)
+        hits = []
+        for fs, fe in fine:
+            _, _, fl, fp, fa = detect(fs, fe)
+            if not _same(fl, main) and fp >= 0.6 and main_p(fa) < 0.25:
+                hits.append((fs, fe, fl, fp))
+        if not hits and not _same(lang, main) and prob >= 0.8 and main_p(allp) < 0.1:
+            hits.append((s, e, lang, prob))  # whole big piece is clearly another language
+        flagged += hits
+    flagged.sort()
     out = []
     i = 0
     while i < len(flagged):

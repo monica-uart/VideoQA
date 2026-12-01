@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from concurrent.futures import ThreadPoolExecutor
 import time
 import traceback
 from datetime import datetime
@@ -49,20 +50,37 @@ def analyze(path: str, checks: set[str], progress: ProgressFn) -> tuple[list[Def
         raise RuntimeError("Cannot open this file - it is damaged or not a video") from None
     notes["info"] = info
     defects: list[Defect] = []
+    from . import audio_checks as ac
+
+    # 1) prepare the sound first (fast), so the slow language AI can start right away
+    progress("Pulling out the sound...")
+    audio = load_audio(info)
+    ad = _ad(audio, notes, progress) if audio is not None else None
+
+    # 2) slow jobs that do not need the pictures run in the background, at the same time
+    #    as the picture watching: the language AI and the decoder check
+    pool = ThreadPoolExecutor(max_workers=2)
+    lang_job = dec_job = None
+    if ad is not None and "language" in checks:
+        lang_job = pool.submit(_timed, lambda: ac.check_language(ad, progress))
+    if info.has_video and "fragment" in checks:
+        dec_job = pool.submit(_timed, lambda: decode_errors(path))
 
     vd = None
     if info.has_video:
         from .video_checks import find_video_defects, scan_video
 
         need_faces = bool(checks & {"delay", "gender"})
-        progress("Watching the pictures...")
+        busy = [n for n, j in (("language", lang_job), ("decoder", dec_job)) if j]
+        progress("Watching the pictures" + (f" (+ {' and '.join(busy)} check at the same time)" if busy else "") + "...")
         vd = scan_video(info, progress, use_faces=need_faces)
         if need_faces and not vd.faces_ok:
             notes["warnings"].append("Face model missing - lip sync and gender checks skipped.")
         errs: list = []
-        if "fragment" in checks:
-            progress("Asking the decoder about broken frames...")
-            errs = decode_errors(path)
+        if dec_job is not None:
+            if not dec_job.done():
+                progress("Waiting for the decoder check...")
+            errs = _job_result(dec_job, "fragment", "Decoder check (in background)", notes) or []
         vdef = find_video_defects(vd, errs)
         keep = {"MISSING_IMAGE": "missing_image", "FROZEN_VIDEO": "missing_image",
                 "VIDEO_BLUR": "blur", "FRAME_FRAGMENT": "fragment"}
@@ -71,14 +89,9 @@ def analyze(path: str, checks: set[str], progress: ProgressFn) -> tuple[list[Def
     else:
         notes["warnings"].append("No picture track found.")
 
-    progress("Pulling out the sound...")
-    audio = load_audio(info)
-    from . import audio_checks as ac
-
     if "no_audio" in checks:
-        defects += ac.check_no_audio(info, None if audio is None else _ad(audio, notes, progress), vd)
-    if audio is not None:
-        ad = _ad(audio, notes, progress)
+        defects += ac.check_no_audio(info, ad, vd)
+    if ad is not None:
         steps = [
             ("audio_lag", "Listening for gaps, clicks and stutter...", lambda: ac.check_audio_lag(ad)),
             ("overlap", "Listening for two voices at once...", lambda: ac.check_overlap(ad)),
@@ -88,13 +101,6 @@ def analyze(path: str, checks: set[str], progress: ProgressFn) -> tuple[list[Def
             if key in checks:
                 progress(msg)
                 defects += _safe(fn, key, notes)
-        if "language" in checks:
-            progress("Finding the language of each speech piece (AI)...")
-            res = _safe(lambda: ac.check_language(ad, progress), "language", notes)
-            if res:
-                d, main = res
-                defects += d
-                notes["main_language"] = main
         if vd is not None and vd.tracks:
             if "delay" in checks:
                 progress("Comparing lips with voice (lip sync)...")
@@ -106,13 +112,39 @@ def analyze(path: str, checks: set[str], progress: ProgressFn) -> tuple[list[Def
                             or (d.kind == "NO_AUDIO" and "no_audio" in checks)]
         elif vd is not None and checks & {"delay", "gender"}:
             notes["warnings"].append("No clear face found - lip sync and voice-gender checks had nothing to compare.")
+        if lang_job is not None:
+            if not lang_job.done():
+                progress("Waiting for the language check to finish...")
+            res = _job_result(lang_job, "language", "Language check (in background)", notes)
+            if res:
+                d, main = res
+                defects += d
+                notes["main_language"] = main
         notes["speech_seconds"] = sum(e - s for s, e in ad.speech)
+    pool.shutdown(wait=True)
 
     defects.sort(key=lambda d: (d.start, d.kind))
     progress("Done")
     notes["timings"] = [t for t in notes["timings"] if t[1] >= 0.5]
     notes["seconds"] = time.time() - t_start
     return defects, notes
+
+
+def _timed(fn):
+    t = time.time()
+    return fn(), time.time() - t
+
+
+def _job_result(job, key, label, notes):
+    """Result of a background job; a failing check is noted and does not stop the others."""
+    try:
+        res, secs = job.result()
+        notes["timings"].append((label, secs))
+        return res
+    except Exception as e:
+        notes["warnings"].append(f"Check '{key}' failed: {e}")
+        notes.setdefault("errors", []).append(traceback.format_exc())
+        return None
 
 
 def _ad(audio, notes, progress):
